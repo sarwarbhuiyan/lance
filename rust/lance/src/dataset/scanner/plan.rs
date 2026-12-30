@@ -79,8 +79,8 @@ use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
-    OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScanRangePlan, Scanner,
-    validate_batch_size,
+    OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScalarIndexUsage,
+    ScanRangePlan, Scanner, validate_batch_size,
 };
 
 type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
@@ -1139,6 +1139,29 @@ impl Scanner {
         (early_expr, conjunction(late))
     }
 
+    /// The scalar index usage to plan with, rejecting combinations where
+    /// moving a condition off its index would change which rows are read.
+    fn checked_scalar_index_usage(&self) -> Result<ScalarIndexUsage> {
+        if self.scalar_index_usage == ScalarIndexUsage::Always {
+            return Ok(ScalarIndexUsage::Always);
+        }
+        let conflict = if self.fast_search {
+            Some("fast_search")
+        } else if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
+            Some("scalar_index_policy=require_full")
+        } else if self.scalar_index_selection.is_some() {
+            Some("explicit index segments")
+        } else {
+            None
+        };
+        match conflict {
+            Some(conflict) => Err(Error::invalid_input(format!(
+                "scalar_index_usage=auto cannot be combined with {conflict}: moving a condition off its index would change which fragments are read"
+            ))),
+            None => Ok(self.scalar_index_usage),
+        }
+    }
+
     pub(super) fn has_missing_row_counts(&self) -> bool {
         self.fragments
             .as_ref()
@@ -1178,6 +1201,7 @@ impl Scanner {
                     fragment_scope.as_ref(),
                     &self.ignored_scalar_index_names,
                     use_scalar_index,
+                    self.checked_scalar_index_usage()?,
                 )
                 .await?;
             let filter_plan =

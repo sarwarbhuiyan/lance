@@ -2345,6 +2345,14 @@ impl DisplayAs for FilteredReadExec {
             };
         }
         let columns = projected_column_names(&self.options.projection).join(", ");
+        let index_choices = (!self.options.index_choices.is_empty()).then(|| {
+            self.options
+                .index_choices
+                .iter()
+                .map(|choice| choice.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         let dynamic_filters = if self.options.pushed_dynamic_filters.is_empty() {
             None
         } else {
@@ -2387,6 +2395,9 @@ impl DisplayAs for FilteredReadExec {
                 if let Some(dynamic_filters) = dynamic_filters {
                     write!(f, ", dynamic_filter=[{}]", dynamic_filters)?;
                 }
+                if let Some(index_choices) = &index_choices {
+                    write!(f, ", index_choices=[{index_choices}]")?;
+                }
                 Ok(())
             }
             DisplayFormatType::TreeRender => {
@@ -2415,6 +2426,9 @@ impl DisplayAs for FilteredReadExec {
                         .map(|i| i.to_string())
                         .unwrap_or("true".to_string()),
                 )?;
+                if let Some(index_choices) = &index_choices {
+                    write!(f, "\nindex_choices=[{index_choices}]")?;
+                }
                 if let Some(dynamic_filters) = dynamic_filters {
                     write!(f, "\ndynamic_filter=[{}]", dynamic_filters)?;
                 }

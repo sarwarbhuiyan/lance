@@ -62,7 +62,7 @@ use super::vector::VectorRefinement;
 use super::{
     BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, FlatKnnPrefilter,
     LanceFilter, MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy,
-    ScalarIndexSelection, Scanner, get_default_batch_size,
+    ScalarIndexSelection, ScalarIndexUsage, Scanner, get_default_batch_size,
 };
 
 impl Scanner {
@@ -113,6 +113,7 @@ impl Scanner {
             fast_search: false,
             use_scalar_index: true,
             scalar_index_policy: ScalarIndexPolicy::default(),
+            scalar_index_usage: ScalarIndexUsage::default(),
             ignored_scalar_index_names: HashSet::new(),
             ordered_index: OrderedIndexMode::default(),
             include_deleted_rows: false,
@@ -896,6 +897,43 @@ impl Scanner {
     pub fn scalar_index_policy(&mut self, policy: ScalarIndexPolicy) -> &mut Self {
         self.scalar_index_policy = policy;
         self
+    }
+
+    /// Set how filter planning uses the scalar indices that can answer parts
+    /// of the filter.
+    ///
+    /// [`ScalarIndexUsage::Always`], the default, searches every eligible
+    /// index. [`ScalarIndexUsage::Auto`] estimates the share of rows each
+    /// condition matches from the open index, and checks a condition above
+    /// its [`SelectivityThresholds`] on the rows the other conditions select
+    /// instead of searching its index. Results do not change. This applies to
+    /// scans and to the prefilters of vector and full text searches; the
+    /// explain plan shows each condition's estimate and decision.
+    ///
+    /// Moving a condition can widen the fragments an index covers, so
+    /// `Auto` cannot be combined with [`Self::fast_search`],
+    /// [`ScalarIndexPolicy::RequireFull`] or a scan restricted to explicit
+    /// index segments: planning fails with [`Error::InvalidInput`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] when a threshold is not between 0 and 1.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::ScalarIndexUsage;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.filter("category = 'a' AND ts < 1000")?
+    ///     .scalar_index_usage(ScalarIndexUsage::auto())?;
+    /// let rows = scan.try_into_batch().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn scalar_index_usage(&mut self, usage: ScalarIndexUsage) -> Result<&mut Self> {
+        usage.validate()?;
+        self.scalar_index_usage = usage;
+        Ok(self)
     }
 
     /// Ignore named scalar indices from expression-filter planning and ordered

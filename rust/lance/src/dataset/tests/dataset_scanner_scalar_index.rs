@@ -22,13 +22,17 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_linalg::distance::MetricType;
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 use rstest::rstest;
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::test_dataset::{
     append_scalar_filter_test_data, assert_plan_equals, make_scalar_filter_test_dataset,
 };
-use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
+use crate::dataset::scanner::{
+    RowAddrMask, RowAddrTreeMap, ScalarIndexUsage, SelectivityThresholds,
+};
 use crate::dataset::{Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -3479,5 +3483,221 @@ async fn test_fm_and_json_fm_cold_index_statistics() {
             .unwrap_or(0)
             > 0,
         "expected positive total_bwt_len in cold JSON-wrapped FM statistics: {json_stats}"
+    );
+}
+
+/// Four fragments of 500 rows: `x` has a B-tree index, `y` a bitmap index and
+/// `z` none, and both indexed columns have NULLs.
+async fn selectivity_dataset(test_uri: &str, use_stable_row_ids: bool) -> Dataset {
+    fn batch(ids: std::ops::Range<i32>) -> RecordBatch {
+        let id = Int32Array::from_iter_values(ids.clone());
+        let x = ids
+            .clone()
+            .map(|id| (id % 10 != 3).then_some(id % 100))
+            .collect::<Int32Array>();
+        let y = ids
+            .clone()
+            .map(|id| (id % 17 != 0).then_some((id * 7) % 20))
+            .collect::<Int32Array>();
+        let z = Int32Array::from_iter_values(ids.map(|id| id % 50));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("x", DataType::Int32, true),
+            ArrowField::new("y", DataType::Int32, true),
+            ArrowField::new("z", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(id), Arc::new(x), Arc::new(y), Arc::new(z)],
+        )
+        .unwrap()
+    }
+
+    let data = batch(0..2000);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(data.clone())], data.schema()),
+        test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 500,
+            enable_stable_row_ids: use_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Small B-tree pages keep its estimates tight on this small table.
+    let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
+        .with_params(&serde_json::json!({ "zone_size": 64 }));
+    dataset
+        .create_index(&["x"], IndexType::Scalar, None, &btree, false)
+        .await
+        .unwrap();
+    let bitmap = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+    dataset
+        .create_index(&["y"], IndexType::Scalar, None, &bitmap, false)
+        .await
+        .unwrap();
+    dataset
+}
+
+fn random_selectivity_filter(rng: &mut SmallRng, depth: u32) -> String {
+    if depth == 0 || rng.random_bool(0.4) {
+        let value = |rng: &mut SmallRng, max: i32| rng.random_range(-5..max + 5);
+        return match rng.random_range(0..9) {
+            0 => format!("x < {}", value(rng, 100)),
+            1 => format!("x >= {}", value(rng, 100)),
+            2 => format!("x = {}", value(rng, 100)),
+            3 => format!(
+                "x IN ({}, {}, {})",
+                value(rng, 100),
+                value(rng, 100),
+                value(rng, 100)
+            ),
+            4 => "x IS NULL".to_string(),
+            5 => format!("y = {}", value(rng, 20)),
+            6 => format!("y < {}", value(rng, 20)),
+            7 => format!("y IS NULL OR y IN ({}, {})", value(rng, 20), value(rng, 20)),
+            _ => format!("z > {}", value(rng, 50)),
+        };
+    }
+    let left = random_selectivity_filter(rng, depth - 1);
+    match rng.random_range(0..3) {
+        0 => format!("({left}) AND ({})", random_selectivity_filter(rng, depth - 1)),
+        1 => format!("({left}) OR ({})", random_selectivity_filter(rng, depth - 1)),
+        _ => format!("NOT ({left})"),
+    }
+}
+
+async fn filtered_ids(
+    dataset: &Dataset,
+    filter: &str,
+    usage: Option<ScalarIndexUsage>,
+) -> Vec<i32> {
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap().project(&["id"]).unwrap();
+    match usage {
+        Some(usage) => {
+            scan.scalar_index_usage(usage).unwrap();
+        }
+        None => {
+            scan.use_scalar_index(false);
+        }
+    }
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+// Moving a condition from the index to the refine filter must never change
+// the result, including with deleted rows and rows the indices do not cover.
+#[rstest]
+#[tokio::test]
+async fn test_scalar_index_usage_auto_matches_always(
+    #[values(false, true)] use_stable_row_ids: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let mut dataset = selectivity_dataset(&test_dir, use_stable_row_ids).await;
+    dataset.delete("id % 13 = 0").await.unwrap();
+    let appended = dataset
+        .scan()
+        .filter("id < 200")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let appended = RecordBatch::try_new(
+        appended.schema(),
+        std::iter::once(
+            arrow_arith::numeric::add(&appended["id"], &Int32Array::new_scalar(2000)).unwrap(),
+        )
+        .chain(appended.columns()[1..].iter().cloned())
+        .collect(),
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let keep_everything = ScalarIndexUsage::Auto(SelectivityThresholds {
+        btree: 0.0,
+        bitmap: 0.0,
+        other: 0.0,
+    });
+    let mut rng = SmallRng::seed_from_u64(42);
+    for _ in 0..24 {
+        let filter = random_selectivity_filter(&mut rng, 3);
+        let expected = filtered_ids(&dataset, &filter, None).await;
+        for usage in [
+            ScalarIndexUsage::Always,
+            ScalarIndexUsage::auto(),
+            keep_everything,
+        ] {
+            assert_eq!(
+                filtered_ids(&dataset, &filter, Some(usage)).await,
+                expected,
+                "filter={filter} usage={usage:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_scalar_index_usage_auto_moves_broad_range_to_refine() {
+    let test_dir = TempStrDir::default();
+    let dataset = selectivity_dataset(&test_dir, false).await;
+    let filter = "x < 90 AND y = 3";
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let always = scan.explain_plan(true).await.unwrap();
+    assert!(!always.contains("index_choices"), "{always}");
+
+    scan.scalar_index_usage(ScalarIndexUsage::auto()).unwrap();
+    let auto = scan.explain_plan(true).await.unwrap();
+    assert!(auto.contains("refine_filter=x < Int32(90)"), "{auto}");
+    assert!(auto.contains("[y = 3]@y_idx(Bitmap) est="), "{auto}");
+    assert!(auto.contains("-> index, [x < 90]@x_idx(BTree) est="), "{auto}");
+    assert!(auto.contains("-> refine]"), "{auto}");
+
+    assert_eq!(
+        filtered_ids(&dataset, filter, Some(ScalarIndexUsage::auto())).await,
+        filtered_ids(&dataset, filter, Some(ScalarIndexUsage::Always)).await
+    );
+}
+
+#[tokio::test]
+async fn test_scalar_index_usage_rejects_invalid_configurations() {
+    let test_dir = TempStrDir::default();
+    let dataset = selectivity_dataset(&test_dir, false).await;
+
+    let mut scan = dataset.scan();
+    let Err(error) = scan.scalar_index_usage(ScalarIndexUsage::Auto(SelectivityThresholds {
+        btree: 1.5,
+        ..Default::default()
+    })) else {
+        panic!("a threshold above 1 must be rejected");
+    };
+    assert!(error.to_string().contains("'btree'"), "{error}");
+
+    let mut scan = dataset.scan();
+    scan.filter("x < 5")
+        .unwrap()
+        .fast_search()
+        .scalar_index_usage(ScalarIndexUsage::auto())
+        .unwrap();
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("scalar_index_usage=auto cannot be combined with fast_search"),
+        "{error}"
     );
 }

@@ -62,8 +62,12 @@ use roaring::RoaringBitmap;
 use tracing::instrument;
 
 mod filter_depth;
+mod selection;
 
 use filter_depth::{MAX_FILTER_DEPTH, normalize_filter};
+pub use selection::{
+    IndexChoice, IndexDecision, ScalarIndexUsage, SelectivityEstimate, SelectivityThresholds,
+};
 
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
@@ -3336,6 +3340,21 @@ pub trait IndexInformationProvider {
     fn planners(&self) -> &[Box<dyn ScalarIndexPlanner>] {
         &[]
     }
+
+    /// How [`apply_scalar_indices`] uses the indices that can answer parts of
+    /// a filter. The default searches every eligible index.
+    fn index_usage(&self) -> ScalarIndexUsage {
+        ScalarIndexUsage::Always
+    }
+
+    /// The estimated share of its index's rows that `search` matches, which
+    /// [`ScalarIndexUsage::Auto`] compares with a threshold.
+    ///
+    /// Returns `None` when the provider has no estimate for the search, which
+    /// is the default. The search then keeps its index.
+    fn estimate_selectivity(&self, _search: &ScalarIndexSearch) -> Option<SelectivityEstimate> {
+        None
+    }
 }
 
 /// Attempt to split a filter expression into a search of scalar indexes and an
@@ -3352,13 +3371,16 @@ pub fn apply_scalar_indices(
     expr: Expr,
     index_info: &dyn IndexInformationProvider,
 ) -> Result<IndexedExpression> {
-    apply_normalized_scalar_indices(normalize_filter(expr)?, index_info)
+    apply_normalized_scalar_indices(normalize_filter(expr)?, index_info).map(|(result, _)| result)
 }
 
+/// Plan `expr`, then apply the provider's [`ScalarIndexUsage`]. Returns the
+/// decision for each condition of the index search under
+/// [`ScalarIndexUsage::Auto`], and none under [`ScalarIndexUsage::Always`].
 fn apply_normalized_scalar_indices(
     expr: Expr,
     index_info: &dyn IndexInformationProvider,
-) -> Result<IndexedExpression> {
+) -> Result<(IndexedExpression, Vec<IndexChoice>)> {
     let mut result = match apply_index_planners(&expr, index_info)? {
         Some(planned) => planned,
         None => visit_node(&expr, index_info).unwrap_or(IndexedExpression::refine_only(expr)),
@@ -3366,10 +3388,14 @@ fn apply_normalized_scalar_indices(
     if let Some(query) = result.scalar_query.as_mut() {
         populate_fragment_bitmaps(query, index_info)?;
     }
+    let mut choices = Vec::new();
+    if let ScalarIndexUsage::Auto(thresholds) = index_info.index_usage() {
+        (result, choices) = selection::select_index_searches(result, index_info, &thresholds);
+    }
     if let Some(refine) = result.refine_expr.take() {
         result.refine_expr = Some(normalize_filter(refine)?);
     }
-    Ok(result)
+    Ok((result, choices))
 }
 
 fn apply_index_planners(
@@ -3493,6 +3519,9 @@ pub struct FilterPlan {
     pub skip_recheck: bool,
     pub refine_expr: Option<Expr>,
     pub full_expr: Option<Expr>,
+    /// The planner's decision for each condition of the index search under
+    /// [`ScalarIndexUsage::Auto`]. Empty under [`ScalarIndexUsage::Always`].
+    pub index_choices: Vec<IndexChoice>,
 }
 
 impl FilterPlan {
@@ -3502,6 +3531,7 @@ impl FilterPlan {
             skip_recheck: true,
             refine_expr: None,
             full_expr: None,
+            index_choices: Vec::new(),
         }
     }
 
@@ -3511,6 +3541,7 @@ impl FilterPlan {
             skip_recheck: true,
             refine_expr: Some(expr.clone()),
             full_expr: Some(expr),
+            index_choices: Vec::new(),
         }
     }
 
@@ -3549,6 +3580,7 @@ impl FilterPlan {
     pub fn make_refine_only(&mut self) {
         self.index_query = None;
         self.refine_expr = self.full_expr.clone();
+        self.index_choices.clear();
     }
 
     /// Return true if there is no refine or recheck of any kind and there is an index query
@@ -3573,7 +3605,8 @@ pub fn create_filter_plan(
 ) -> Result<FilterPlan> {
     let filter = normalize_filter(filter)?;
     if use_scalar_index {
-        let indexed_expr = apply_normalized_scalar_indices(filter.clone(), index_info)?;
+        let (indexed_expr, index_choices) =
+            apply_normalized_scalar_indices(filter.clone(), index_info)?;
         let mut skip_recheck = false;
         if let Some(scalar_query) = indexed_expr.scalar_query.as_ref() {
             skip_recheck = !scalar_query.needs_recheck();
@@ -3583,14 +3616,10 @@ pub fn create_filter_plan(
             refine_expr: indexed_expr.refine_expr,
             full_expr: Some(filter),
             skip_recheck,
+            index_choices,
         })
     } else {
-        Ok(FilterPlan {
-            index_query: None,
-            skip_recheck: true,
-            refine_expr: Some(filter.clone()),
-            full_expr: Some(filter),
-        })
+        Ok(FilterPlan::new_refine_only(filter))
     }
 }
 

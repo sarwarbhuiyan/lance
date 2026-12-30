@@ -209,6 +209,10 @@ name = "scalar_index"
 harness = false
 
 [[bench]]
+name = "scalar_index_usage"
+harness = false
+
+[[bench]]
 name = "membership_planning"
 harness = false
 

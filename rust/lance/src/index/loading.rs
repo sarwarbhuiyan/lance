@@ -30,8 +30,8 @@ use lance_file::versions::OpenedFileReader;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::expression::{
-    IndexInformationProvider, MultiQueryParser, ScalarIndexPlanner, ScalarQueryParser,
-    extract_nested_column_path,
+    IndexInformationProvider, MultiQueryParser, ScalarIndexPlanner, ScalarIndexSearch,
+    ScalarIndexUsage, ScalarQueryParser, SelectivityEstimate, extract_nested_column_path,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{QueryDomain, ScalarIndexPlugin};
@@ -480,6 +480,25 @@ pub struct ScalarIndexInfo {
     fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>>,
     /// One planner per index keyed on more than one column.
     planners: Vec<Box<dyn ScalarIndexPlanner>>,
+    /// How planning uses the indices.
+    index_usage: ScalarIndexUsage,
+    /// Estimates for [`ScalarIndexUsage::Auto`], keyed by the search they
+    /// were made for. A search without one keeps its index.
+    selectivity: Vec<(ScalarIndexSearch, SelectivityEstimate)>,
+}
+
+impl ScalarIndexInfo {
+    /// Plan with `index_usage`, using `selectivity` from
+    /// [`crate::index::selectivity::estimate_planned_searches`].
+    pub(crate) fn with_index_usage(
+        mut self,
+        index_usage: ScalarIndexUsage,
+        selectivity: Vec<(ScalarIndexSearch, SelectivityEstimate)>,
+    ) -> Self {
+        self.index_usage = index_usage;
+        self.selectivity = selectivity;
+        self
+    }
 }
 
 impl IndexInformationProvider for ScalarIndexInfo {
@@ -497,6 +516,17 @@ impl IndexInformationProvider for ScalarIndexInfo {
 
     fn planners(&self) -> &[Box<dyn ScalarIndexPlanner>] {
         &self.planners
+    }
+
+    fn index_usage(&self) -> ScalarIndexUsage {
+        self.index_usage
+    }
+
+    fn estimate_selectivity(&self, search: &ScalarIndexSearch) -> Option<SelectivityEstimate> {
+        self.selectivity
+            .iter()
+            .find(|(estimated, _)| estimated == search)
+            .map(|(_, estimate)| *estimate)
     }
 }
 
@@ -1104,6 +1134,9 @@ impl Dataset {
         })
     }
 
+    /// The scalar index information to plan `expr` with. Under
+    /// [`ScalarIndexUsage::Auto`] it carries an estimate for each search the
+    /// filter plans, see [`crate::index::selectivity`].
     pub(crate) async fn scalar_index_info_for_filter(
         &self,
         expr: &Expr,
@@ -1111,6 +1144,7 @@ impl Dataset {
         fragment_scope: Option<&RoaringBitmap>,
         ignored_names: &HashSet<String>,
         use_scalar_index: bool,
+        index_usage: ScalarIndexUsage,
     ) -> Result<ScalarIndexInfo> {
         if !use_scalar_index {
             return self
@@ -1125,13 +1159,20 @@ impl Dataset {
                 listed.as_ref()
             }
         };
-        self.scalar_index_info_from_listing(
-            expr,
-            indices,
-            ignored_names,
-            ScalarIndexPlanning::Query(fragment_scope),
-        )
-        .await
+        let info = self
+            .scalar_index_info_from_listing(
+                expr,
+                indices,
+                ignored_names,
+                ScalarIndexPlanning::Query(fragment_scope),
+            )
+            .await?;
+        if index_usage == ScalarIndexUsage::Always {
+            return Ok(info);
+        }
+        let selectivity =
+            crate::index::selectivity::estimate_planned_searches(self, expr, &info).await?;
+        Ok(info.with_index_usage(index_usage, selectivity))
     }
 
     pub(crate) async fn scalar_index_info_from_listing(
@@ -1456,6 +1497,7 @@ impl Dataset {
             indexed_columns: index_info_map,
             fragment_bitmaps,
             planners: planners.into_values().collect(),
+            ..Default::default()
         })
     }
 

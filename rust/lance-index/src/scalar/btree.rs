@@ -17,7 +17,7 @@ use std::{
 
 use super::{
     AnyQuery, BuiltinIndexType, IndexFile, IndexReader, IndexStore, IndexWriter, LOOKUP_BATCH_SIZE,
-    MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
+    MatchingRowsEstimate, MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
     SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
 use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
@@ -585,6 +585,14 @@ impl BTreeLookup {
                 .transpose()?
         };
         Ok((min, max))
+    }
+
+    fn null_counts(&self) -> Result<&UInt32Array> {
+        self.batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| Error::internal("BTree lookup null_count column must be UInt32"))
     }
 
     fn page_numbers(&self) -> Result<&UInt32Array> {
@@ -2927,6 +2935,17 @@ impl ScalarIndex for BTreeIndex {
             self.index_cache.insert_with_key(&key, result).await;
         }
         Ok(SearchResult::Exact(rows))
+    }
+
+    async fn estimate_matching_rows(
+        &self,
+        query: &dyn AnyQuery,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<Option<MatchingRowsEstimate>> {
+        match query.as_any().downcast_ref::<SargableQuery>() {
+            Some(query) => BTreeIndex::estimate_matching_rows(self, query),
+            None => Ok(None),
+        }
     }
 
     fn as_ordered(&self) -> Option<&dyn OrderedScalarIndex> {
@@ -9874,5 +9893,90 @@ mod tests {
         assert_eq!(state.page_lookup.all_null_pages, vec![0]);
         assert_eq!(state.page_lookup.null_pages, vec![1]);
         assert_state_roundtrips(&state);
+    }
+
+    /// 10,000 rows on pages of 256: 500 NULLs, then the values 0 to 949, each
+    /// on 10 consecutive rows. A value can straddle two pages, so each end of
+    /// a range can leave two pages partly matching.
+    async fn estimate_fixture() -> (TempObjDir, Arc<BTreeIndex>) {
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let values = (0..10_000_i32)
+            .map(|row| (row >= 500).then_some((row - 500) / 10))
+            .collect::<arrow_array::Int32Array>();
+        let data = RecordBatch::try_from_iter(vec![
+            ("value", Arc::new(values) as arrow_array::ArrayRef),
+            (
+                "_rowaddr",
+                Arc::new(arrow_array::UInt64Array::from_iter_values(0..10_000)) as _,
+            ),
+        ])
+        .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            data.schema(),
+            stream::iter(vec![Ok(data)]),
+        ));
+        train_btree_index(stream, store.as_ref(), 256, None, None)
+            .await
+            .unwrap();
+        let index = BTreeIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        (tmpdir, index)
+    }
+
+    #[rstest::rstest]
+    #[case::range(SargableQuery::Range(
+        Bound::Included(ScalarValue::Int32(Some(100))),
+        Bound::Excluded(ScalarValue::Int32(Some(400)))
+    ), 4)]
+    #[case::broad_range(SargableQuery::Range(
+        Bound::Unbounded,
+        Bound::Excluded(ScalarValue::Int32(Some(900)))
+    ), 2)]
+    #[case::equals(SargableQuery::Equals(ScalarValue::Int32(Some(7))), 2)]
+    #[case::in_list(SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![1, 500, 949]))), 6)]
+    #[case::absent(SargableQuery::Equals(ScalarValue::Int32(Some(5_000))), 1)]
+    #[case::is_null(SargableQuery::IsNull(), 0)]
+    #[tokio::test]
+    async fn test_estimate_matching_rows_brackets_exact_count(
+        #[case] query: SargableQuery,
+        #[case] max_partial_pages: u64,
+    ) {
+        let (_tmpdir, index) = estimate_fixture().await;
+        let SearchResult::Exact(rows) = index
+            .search_with_options(
+                &query,
+                SearchOptions::default().with_track_nulls(false),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("btree search is exact");
+        };
+        let exact = rows.len().unwrap();
+        let estimate = ScalarIndex::estimate_matching_rows(index.as_ref(), &query, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            estimate.lower <= exact && exact <= estimate.upper,
+            "{estimate:?} does not bracket {exact}"
+        );
+        assert!(
+            estimate.upper - estimate.lower <= max_partial_pages * 256,
+            "{estimate:?} is wider than {max_partial_pages} pages"
+        );
+        let expected_nulls = if matches!(query, SargableQuery::IsNull()) {
+            0
+        } else {
+            500
+        };
+        assert_eq!(estimate.null_rows, expected_nulls);
     }
 }

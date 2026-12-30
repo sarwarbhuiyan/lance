@@ -13,7 +13,7 @@ use lance_index::{
     metrics::NoOpMetricsCollector,
     prefilter::PreFilter,
     scalar::BuiltinIndexType,
-    scalar::expression::{ScalarIndexExpr, ScalarIndexLoader, create_filter_plan},
+    scalar::expression::{ScalarIndexExpr, ScalarIndexLoader, ScalarIndexUsage, create_filter_plan},
 };
 use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, index_details_are_row_addrs};
@@ -70,9 +70,11 @@ pub async fn evaluate_exact_scalar_filter(
 /// without reading scalar index postings, using the same floating-point
 /// normalization as execution.
 pub async fn can_evaluate_exact_scalar_filter(dataset: &Arc<Dataset>, expr: &Expr) -> Result<bool> {
-    Ok(plan_exact_scalar_filter(dataset, expr, None, &[], None)
-        .await?
-        .is_ok())
+    Ok(
+        plan_exact_scalar_filter(dataset, expr, None, &[], None, ScalarIndexUsage::Always)
+            .await?
+            .is_ok(),
+    )
 }
 
 /// Evaluate a resolved filter expression using only the named scalar segment
@@ -89,12 +91,64 @@ pub async fn evaluate_scoped_exact_scalar_filter(
     ignored_scalar_index_names: &[String],
     segment_uuids: Option<&HashSet<Uuid>>,
 ) -> Result<ExactScalarEval> {
+    evaluate_scoped_exact_scalar_filter_with_usage(
+        dataset,
+        expr,
+        scope_fragments,
+        ignored_scalar_index_names,
+        segment_uuids,
+        ScalarIndexUsage::Always,
+    )
+    .await
+}
+
+/// [`evaluate_scoped_exact_scalar_filter`] with a choice of how the filter
+/// planner uses the scalar indices, see [`ScalarIndexUsage`].
+///
+/// Under [`ScalarIndexUsage::Auto`], a condition that matches too many rows
+/// to be worth its index search is left to row evaluation, so the result is
+/// [`ExactScalarEval::RequiresResidual`] and the caller evaluates the
+/// predicate on row data.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion_expr::{col, lit};
+/// # use lance::{Dataset, Result};
+/// use lance::dataset::retrieval::{ExactScalarEval, evaluate_scoped_exact_scalar_filter_with_usage};
+/// use lance::dataset::scanner::ScalarIndexUsage;
+///
+/// # async fn example(dataset: Arc<Dataset>) -> Result<()> {
+/// let eval = evaluate_scoped_exact_scalar_filter_with_usage(
+///     &dataset,
+///     &col("id").lt(lit(1_000)),
+///     None,
+///     &[],
+///     None,
+///     ScalarIndexUsage::auto(),
+/// )
+/// .await?;
+/// if let ExactScalarEval::RequiresResidual { reason } = eval {
+///     println!("evaluate the filter on rows: {reason}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn evaluate_scoped_exact_scalar_filter_with_usage(
+    dataset: &Arc<Dataset>,
+    expr: &Expr,
+    scope_fragments: Option<&RoaringBitmap>,
+    ignored_scalar_index_names: &[String],
+    segment_uuids: Option<&HashSet<Uuid>>,
+    index_usage: ScalarIndexUsage,
+) -> Result<ExactScalarEval> {
+    index_usage.validate()?;
     let (index_expr, scope) = match plan_exact_scalar_filter(
         dataset,
         expr,
         scope_fragments,
         ignored_scalar_index_names,
         segment_uuids,
+        index_usage,
     )
     .await?
     {
@@ -409,6 +463,7 @@ pub async fn evaluate_assigned_scalar_filter(
         &ignored,
         Some(&selected),
         allow_conservative,
+        ScalarIndexUsage::Always,
     )
     .await?
     else {
@@ -465,6 +520,7 @@ async fn plan_exact_scalar_filter(
     scope_fragments: Option<&RoaringBitmap>,
     ignored_scalar_index_names: &[String],
     segment_uuids: Option<&HashSet<Uuid>>,
+    index_usage: ScalarIndexUsage,
 ) -> Result<std::result::Result<(ScalarIndexExpr, RoaringBitmap), &'static str>> {
     Ok(plan_assigned_scalar_filter(
         dataset,
@@ -473,6 +529,7 @@ async fn plan_exact_scalar_filter(
         ignored_scalar_index_names,
         segment_uuids,
         false,
+        index_usage,
     )
     .await?
     .map(|(index_expr, scope, _)| (index_expr, scope)))
@@ -485,6 +542,7 @@ async fn plan_assigned_scalar_filter(
     ignored_scalar_index_names: &[String],
     segment_uuids: Option<&HashSet<Uuid>>,
     allow_conservative: bool,
+    index_usage: ScalarIndexUsage,
 ) -> Result<std::result::Result<(ScalarIndexExpr, RoaringBitmap, bool), &'static str>> {
     let mut ignored: HashSet<String> = ignored_scalar_index_names.iter().cloned().collect();
     if let Some(selected) = segment_uuids {
@@ -528,7 +586,7 @@ async fn plan_assigned_scalar_filter(
     };
 
     let info = dataset
-        .scalar_index_info_for_filter(expr.as_ref(), None, None, &ignored, true)
+        .scalar_index_info_for_filter(expr.as_ref(), None, None, &ignored, true, index_usage)
         .await?;
     let plan = create_filter_plan(expr.into_owned(), &info, true)?;
     if !allow_conservative && !plan.is_exact_index_search() {

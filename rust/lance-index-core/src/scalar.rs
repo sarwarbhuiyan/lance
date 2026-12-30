@@ -979,6 +979,64 @@ pub fn downcast_scalar_index<T: ScalarIndex + 'static>(
     }
 }
 
+/// How many rows of an index a query matches, as estimated by
+/// [`ScalarIndex::estimate_matching_rows`].
+///
+/// Counts are rows the index holds, which can include deleted rows. `lower`
+/// and `upper` bracket the rows for which the query is TRUE, to the precision
+/// the index keeps: a B-tree, for example, counts whole pages. `null_rows` is
+/// the number of rows for which the query is NULL (unknown), which a planner
+/// needs to estimate the negation of the query.
+///
+/// ```
+/// use lance_index_core::scalar::MatchingRowsEstimate;
+///
+/// // Two pages of 4,096 rows match fully and one more page partly.
+/// let estimate = MatchingRowsEstimate::new(2 * 4096, 3 * 4096, 0)?;
+/// assert_eq!(estimate.midpoint(), 10_240);
+/// assert!(MatchingRowsEstimate::new(10, 5, 0).is_err());
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchingRowsEstimate {
+    /// The fewest rows for which the query can be TRUE.
+    pub lower: u64,
+    /// The most rows for which the query can be TRUE.
+    pub upper: u64,
+    /// The rows for which the query is NULL.
+    pub null_rows: u64,
+}
+
+impl MatchingRowsEstimate {
+    /// Create an estimate, rejecting a lower bound above the upper bound.
+    pub fn new(lower: u64, upper: u64, null_rows: u64) -> Result<Self> {
+        if lower > upper {
+            return Err(Error::invalid_input(format!(
+                "matching rows estimate has lower bound {lower} above upper bound {upper}"
+            )));
+        }
+        Ok(Self {
+            lower,
+            upper,
+            null_rows,
+        })
+    }
+
+    /// The row count halfway between the bounds.
+    pub fn midpoint(&self) -> u64 {
+        self.lower + (self.upper - self.lower) / 2
+    }
+
+    /// Add the estimates of disjoint parts of one index, such as its segments.
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        Some(Self {
+            lower: self.lower.checked_add(other.lower)?,
+            upper: self.upper.checked_add(other.upper)?,
+            null_rows: self.null_rows.checked_add(other.null_rows)?,
+        })
+    }
+}
+
 /// A trait for a scalar index, a structure that can determine row ids that satisfy scalar queries
 #[async_trait]
 pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
@@ -1015,6 +1073,22 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         _query: &dyn AnyQuery,
         _metrics: &dyn MetricsCollector,
     ) -> Result<Option<RoaringBitmap>> {
+        Ok(None)
+    }
+
+    /// Estimate how many rows of this index match `query`, so a planner can
+    /// decide whether searching the index is cheaper than evaluating the
+    /// query on the rows that other conditions select.
+    ///
+    /// An estimate must cost much less than [`Self::search`]: work from what
+    /// the open index already holds, or from small reads the search would make
+    /// anyway. Returns `None` when the index cannot estimate the query, which
+    /// is the default.
+    async fn estimate_matching_rows(
+        &self,
+        _query: &dyn AnyQuery,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<Option<MatchingRowsEstimate>> {
         Ok(None)
     }
 

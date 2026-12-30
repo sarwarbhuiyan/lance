@@ -41,6 +41,7 @@ use uuid::Uuid;
 use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::index::DatasetIndexRemapperOptions;
 use crate::dataset::optimize::{CompactionOptions, CompactionTask, TaskData, commit_compaction};
+use crate::dataset::scanner::ScalarIndexUsage;
 use crate::dataset::transaction::Operation;
 use crate::dataset::{WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
@@ -4875,6 +4876,62 @@ async fn test_scoped_exact_scalar_filter_empty_fragment_scope_returns_allow_noth
             assert_eq!(mask.as_ref(), &RowAddrMask::allow_nothing());
         }
         other => panic!("expected empty Exact mask, got {other:?}"),
+    }
+}
+
+// Under auto a condition too broad for its index is left to the caller's row
+// evaluation, while a selective one is still answered by the index.
+#[rstest]
+#[case::broad(col("grp").gt_eq(lit(0i32)), false)]
+#[case::selective(col("grp").eq(lit(99i32)), true)]
+#[tokio::test]
+async fn test_scoped_exact_scalar_filter_with_auto_usage(
+    #[case] expr: Expr,
+    #[case] answered_by_index: bool,
+) {
+    let mut ds = Dataset::write(batch_reader(vector_batch(0, 16, 4)), "memory://", None)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+
+    let always = evaluate_scoped_exact_scalar_filter(&ds, &expr, None, &[], None)
+        .await
+        .unwrap();
+    assert!(matches!(always, ExactScalarEval::Exact { .. }), "{always:?}");
+
+    let auto = evaluate_scoped_exact_scalar_filter_with_usage(
+        &ds,
+        &expr,
+        None,
+        &[],
+        None,
+        ScalarIndexUsage::auto(),
+    )
+    .await
+    .unwrap();
+    if answered_by_index {
+        let (
+            ExactScalarEval::Exact { mask: auto, .. },
+            ExactScalarEval::Exact { mask: always, .. },
+        ) = (&auto, &always)
+        else {
+            panic!("expected exact masks, got {auto:?} and {always:?}");
+        };
+        assert_eq!(auto, always);
+    } else {
+        assert!(
+            matches!(auto, ExactScalarEval::RequiresResidual { .. }),
+            "{auto:?}"
+        );
     }
 }
 

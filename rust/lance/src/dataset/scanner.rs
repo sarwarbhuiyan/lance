@@ -40,6 +40,7 @@ pub(crate) use sort_view::bound_sort_input;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use aggregate_split::AggregateSplitPlan;
+pub use lance_index::scalar::expression::{ScalarIndexUsage, SelectivityThresholds};
 pub use lance_index::scalar::inverted::FtsSearchAfter;
 pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
@@ -706,6 +707,9 @@ pub struct Scanner {
     /// to handle this better in the future as well)
     use_scalar_index: bool,
     scalar_index_policy: ScalarIndexPolicy,
+    /// Whether filter planning searches every eligible scalar index or only
+    /// those whose conditions are selective.
+    scalar_index_usage: ScalarIndexUsage,
 
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,

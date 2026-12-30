@@ -18,7 +18,7 @@ use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, Result};
 use lance_datafusion::planner::Planner;
 use lance_file::reader::FileReaderOptions;
-use lance_index::scalar::expression::FilterPlan;
+use lance_index::scalar::expression::{FilterPlan, IndexChoice};
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::Fragment;
 use lance_table_runtime::fragment::read_defaults::{self, fragment_readahead_for_budget};
@@ -215,6 +215,10 @@ pub struct FilteredReadOptions {
     pub(crate) use_scalar_index: bool,
     /// Scanner ignored scalar index names threaded into execute-time fragment pruning.
     pub(crate) ignored_scalar_index_names: Arc<HashSet<String>>,
+    /// The planner's decision for each condition of the index search, shown
+    /// in the plan. Empty unless the plan was made with
+    /// `ScalarIndexUsage::Auto`.
+    pub(crate) index_choices: Arc<[IndexChoice]>,
     /// The threading mode to use for the scan
     pub threading_mode: FilteredReadThreadingMode,
     /// The size of the I/O buffer to use for the scan
@@ -313,6 +317,7 @@ impl FilteredReadOptions {
             pushed_static_prune: None,
             use_scalar_index: true,
             ignored_scalar_index_names: Arc::new(HashSet::new()),
+            index_choices: Arc::new([]),
             io_buffer_size_bytes: None,
             materialization_readahead_bytes: None,
             only_indexed_fragments: false,
@@ -536,6 +541,7 @@ impl FilteredReadOptions {
         self.pushed_static_prune = None;
         self.refine_filter = refine_filter;
         self.full_filter = full_filter;
+        self.index_choices = Arc::new([]);
         Ok(self)
     }
 
@@ -547,6 +553,7 @@ impl FilteredReadOptions {
         self.pushed_static_prune = None;
         self.refine_filter = filter_plan.refine_expr;
         self.full_filter = filter_plan.full_expr;
+        self.index_choices = filter_plan.index_choices.into();
         self
     }
 

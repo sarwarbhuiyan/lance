@@ -35,6 +35,7 @@ pub(crate) mod provenance;
 pub(crate) mod remap;
 pub mod scalar;
 pub(crate) mod scalar_logical;
+pub(crate) mod selectivity;
 mod scan_statistics;
 pub(crate) mod segment;
 pub(crate) mod segment_coverage;

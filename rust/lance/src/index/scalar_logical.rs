@@ -18,7 +18,8 @@ use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
-    AnyQuery, CreatedIndex, ScalarIndex, SearchOptions, SearchResult, UpdateCriteria,
+    AnyQuery, CreatedIndex, MatchingRowsEstimate, ScalarIndex, SearchOptions, SearchResult,
+    UpdateCriteria,
 };
 use lance_index::{Index, IndexType};
 use lance_select::NullableRowAddrSet;
@@ -298,6 +299,28 @@ impl ScalarIndex for LogicalScalarIndex {
             .try_collect()
             .await?;
         combine_search_results(results)
+    }
+
+    async fn estimate_matching_rows(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<MatchingRowsEstimate>> {
+        let estimates: Vec<Option<MatchingRowsEstimate>> = self
+            .fanout
+            .run(|i| async move { self.segments[i].estimate_matching_rows(query, metrics).await })
+            .try_collect()
+            .await?;
+        // Segments cover disjoint fragments, so their counts add. One segment
+        // without an estimate leaves the whole index without one.
+        let mut total = MatchingRowsEstimate::new(0, 0, 0)?;
+        for estimate in estimates {
+            let Some(sum) = estimate.and_then(|estimate| total.checked_add(&estimate)) else {
+                return Ok(None);
+            };
+            total = sum;
+        }
+        Ok(Some(total))
     }
 
     fn lookup<'a>(
@@ -3414,5 +3437,65 @@ mod tests {
                 vec![(1, u64::from(RowAddress::new_from_parts(1, 2)))]
             );
         }
+    }
+
+    // One segment per fragment of 64 rows holding 0 to 255. B-tree pages hold
+    // 16 rows, so a range end inside a page leaves that page partly matching.
+    #[rstest]
+    #[case::btree(IndexType::BTree, BuiltinIndexType::BTree, 2 * 16)]
+    #[case::bitmap(IndexType::Bitmap, BuiltinIndexType::Bitmap, 0)]
+    #[tokio::test]
+    async fn test_estimate_matching_rows_adds_segments(
+        #[case] index_type: IndexType,
+        #[case] builtin: BuiltinIndexType,
+        #[case] max_width: u64,
+    ) {
+        let test_dir = TempStrDir::default();
+        let mut dataset = lance_datagen::gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .into_dataset(
+                test_dir.as_str(),
+                FragmentCount::from(4),
+                FragmentRowCount::from(64),
+            )
+            .await
+            .unwrap();
+        let params = ScalarIndexParams::for_builtin(builtin)
+            .with_params(&serde_json::json!({ "zone_size": 16 }));
+        let mut segments = Vec::new();
+        for fragment in dataset.get_fragments() {
+            segments.push(
+                CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+                    .name("value_idx".to_string())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("value_idx", "value", segments)
+            .await
+            .unwrap();
+        let logical =
+            open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                .await
+                .unwrap();
+
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(10))),
+            Bound::Excluded(ScalarValue::Int32(Some(200))),
+        );
+        let estimate = logical
+            .estimate_matching_rows(&query, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            estimate.lower <= 190 && 190 <= estimate.upper,
+            "{estimate:?} does not bracket 190 rows"
+        );
+        assert!(estimate.upper - estimate.lower <= max_width, "{estimate:?}");
+        assert_eq!(estimate.null_rows, 0);
     }
 }

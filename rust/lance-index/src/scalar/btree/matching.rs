@@ -14,9 +14,47 @@ use super::{
     BTreeIndex, Matches, OrderableScalarValue, PageQuery, compute_next_prefix, dedup_matches,
     wrap_bound,
 };
-use crate::scalar::{SargableQuery, SearchOptions};
+use crate::scalar::{MatchingRowsEstimate, SargableQuery, SearchOptions};
 
 impl BTreeIndex {
+    /// Estimate the rows matching `query` from the page lookup alone.
+    ///
+    /// Pages the lookup proves fully matching count toward both bounds, and
+    /// pages that may partly match count toward the upper bound only. Each
+    /// page counts as `batch_size` rows, so the last, shorter page of each
+    /// part can make a bound overshoot by less than one page.
+    pub(super) fn estimate_matching_rows(
+        &self,
+        query: &SargableQuery,
+    ) -> Result<Option<MatchingRowsEstimate>> {
+        let null_rows: u64 = self
+            .page_lookup
+            .null_counts()?
+            .values()
+            .iter()
+            .map(|&count| u64::from(count))
+            .sum();
+        let (lower, upper, null_rows) = match query {
+            SargableQuery::FullTextSearch(_) => return Ok(None),
+            // The lookup counts the nulls of every page exactly.
+            SargableQuery::IsNull() => (null_rows, null_rows, 0),
+            _ => {
+                let pages = self.matching_pages(query, SearchOptions::default())?;
+                let (mut all, mut some) = (0_u64, 0_u64);
+                for page in &pages {
+                    match page {
+                        Matches::All(_) => all += 1,
+                        Matches::Some(_) => some += 1,
+                        Matches::AllUnknown(_) => {}
+                    }
+                }
+                let rows = |pages: u64| pages.saturating_mul(self.batch_size);
+                (rows(all), rows(all + some), null_rows)
+            }
+        };
+        MatchingRowsEstimate::new(lower, upper, null_rows).map(Some)
+    }
+
     pub(super) fn matching_pages(
         &self,
         query: &SargableQuery,
