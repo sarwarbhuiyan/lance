@@ -10,9 +10,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{
     Array, Decimal32Array, Decimal64Array, Int32Array, PrimitiveArray, RecordBatch,
-    RecordBatchIterator, StringArray,
+    RecordBatchIterator, StringArray, StructArray,
 };
-use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tempfile::TempStrDir;
@@ -3682,6 +3682,66 @@ async fn test_scalar_index_usage_auto_moves_broad_range_to_refine() {
         filtered_ids(&dataset, filter, Some(ScalarIndexUsage::auto())).await,
         filtered_ids(&dataset, filter, Some(ScalarIndexUsage::Always)).await
     );
+}
+
+// The refine expression cannot name a struct child, so a broad condition on a
+// nested index must keep its index instead of failing the query.
+#[tokio::test]
+async fn test_scalar_index_usage_auto_keeps_nested_index() {
+    let test_dir = TempStrDir::default();
+    let ts_field = Arc::new(ArrowField::new("ts", DataType::Int32, false));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new(
+            "meta",
+            DataType::Struct(Fields::from(vec![ts_field.clone()])),
+            false,
+        ),
+        ArrowField::new("task", DataType::Utf8, false),
+    ]));
+    let ids = Int32Array::from_iter_values(0..1000);
+    let meta = StructArray::from(vec![(
+        ts_field,
+        Arc::new(Int32Array::from_iter_values((0..1000).map(|id| id % 100))) as Arc<dyn Array>,
+    )]);
+    let tasks = StringArray::from_iter_values((0..1000).map(|id| format!("t{}", id % 50)));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(ids), Arc::new(meta), Arc::new(tasks)],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &test_dir,
+        Some(WriteParams {
+            max_rows_per_file: 250,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
+        .with_params(&serde_json::json!({ "zone_size": 64 }));
+    dataset
+        .create_index(&["meta.ts"], IndexType::Scalar, None, &btree, false)
+        .await
+        .unwrap();
+
+    let filter = "meta.ts < 90 AND task = 't42'";
+    let expected = filtered_ids(&dataset, filter, None).await;
+    assert_eq!(
+        expected,
+        (0..1000)
+            .filter(|id| id % 100 < 90 && id % 50 == 42)
+            .collect::<Vec<_>>()
+    );
+    for usage in [ScalarIndexUsage::Always, ScalarIndexUsage::auto()] {
+        assert_eq!(
+            filtered_ids(&dataset, filter, Some(usage)).await,
+            expected,
+            "usage={usage:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -23,7 +23,6 @@
 //! results: the refine expression checks it on every candidate row.
 
 use std::fmt;
-use std::str::FromStr;
 
 use lance_core::{Error, Result};
 
@@ -36,13 +35,11 @@ use crate::scalar::MatchingRowsEstimate;
 /// ```
 /// use lance_index::scalar::expression::{ScalarIndexUsage, SelectivityThresholds};
 ///
-/// assert_eq!("always".parse::<ScalarIndexUsage>()?, ScalarIndexUsage::Always);
 /// let usage = ScalarIndexUsage::Auto(SelectivityThresholds {
 ///     btree: 0.05,
 ///     ..Default::default()
 /// });
 /// usage.validate()?;
-/// assert!("sometimes".parse::<ScalarIndexUsage>().is_err());
 /// # Ok::<(), lance_core::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -68,23 +65,6 @@ impl ScalarIndexUsage {
         match self {
             Self::Always => Ok(()),
             Self::Auto(thresholds) => thresholds.validate(),
-        }
-    }
-}
-
-impl FromStr for ScalarIndexUsage {
-    type Err = Error;
-
-    /// Parse `always` or `auto` (with the default thresholds).
-    fn from_str(value: &str) -> Result<Self> {
-        if value.eq_ignore_ascii_case("always") {
-            Ok(Self::Always)
-        } else if value.eq_ignore_ascii_case("auto") {
-            Ok(Self::auto())
-        } else {
-            Err(Error::invalid_input(format!(
-                "unknown scalar_index_usage '{value}', expected always or auto"
-            )))
         }
     }
 }
@@ -628,12 +608,5 @@ mod tests {
         let error = ScalarIndexUsage::Auto(thresholds).validate().unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains(&format!("'{name}'")), "{error}");
-    }
-
-    #[rstest]
-    #[case::always("always", ScalarIndexUsage::Always)]
-    #[case::auto("AUTO", ScalarIndexUsage::auto())]
-    fn usage_parses(#[case] value: &str, #[case] expected: ScalarIndexUsage) {
-        assert_eq!(value.parse::<ScalarIndexUsage>().unwrap(), expected);
     }
 }

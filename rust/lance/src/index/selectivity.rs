@@ -25,9 +25,10 @@ use crate::index::loading::ScalarIndexInfo;
 /// Estimate the share of rows each search of `expr`'s index plan matches.
 ///
 /// A search is left out when its threshold is 1, since no estimate can move
-/// it off its index; when its index cannot estimate it; when its fragment
-/// coverage is unknown; or when a covered fragment has no physical row count.
-/// Such a search keeps its index.
+/// it off its index; when its column is not a top-level field, since the
+/// refine expression can only name top-level columns; when its index cannot
+/// estimate it; when its fragment coverage is unknown; or when a covered
+/// fragment has no physical row count. Such a search keeps its index.
 pub async fn estimate_planned_searches(
     dataset: &Dataset,
     expr: &Expr,
@@ -39,10 +40,14 @@ pub async fn estimate_planned_searches(
     };
     let mut searches = Vec::new();
     collect_searches(&index_query, &mut searches);
+    let schema = dataset.schema();
     let estimates = try_join_all(
         searches
             .into_iter()
-            .filter(|search| thresholds.for_index_type(&search.index_type) < 1.0)
+            .filter(|search| {
+                thresholds.for_index_type(&search.index_type) < 1.0
+                    && schema.fields.iter().any(|field| field.name == search.column)
+            })
             .map(|search| estimate_search(dataset, index_info, search)),
     )
     .await?;
