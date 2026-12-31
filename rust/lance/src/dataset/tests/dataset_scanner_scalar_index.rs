@@ -3562,8 +3562,14 @@ fn random_selectivity_filter(rng: &mut SmallRng, depth: u32) -> String {
     }
     let left = random_selectivity_filter(rng, depth - 1);
     match rng.random_range(0..3) {
-        0 => format!("({left}) AND ({})", random_selectivity_filter(rng, depth - 1)),
-        1 => format!("({left}) OR ({})", random_selectivity_filter(rng, depth - 1)),
+        0 => format!(
+            "({left}) AND ({})",
+            random_selectivity_filter(rng, depth - 1)
+        ),
+        1 => format!(
+            "({left}) OR ({})",
+            random_selectivity_filter(rng, depth - 1)
+        ),
         _ => format!("NOT ({left})"),
     }
 }
@@ -3584,10 +3590,7 @@ async fn filtered_ids(
         }
     }
     let batch = scan.try_into_batch().await.unwrap();
-    let mut ids = batch["id"]
-        .as_primitive::<Int32Type>()
-        .values()
-        .to_vec();
+    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
     ids.sort_unstable();
     ids
 }
@@ -3626,7 +3629,8 @@ async fn test_scalar_index_usage_auto_matches_always(
         .await
         .unwrap();
 
-    let keep_everything = ScalarIndexUsage::Auto(SelectivityThresholds {
+    // Moves every condition estimated to match any row.
+    let move_everything = ScalarIndexUsage::Auto(SelectivityThresholds {
         btree: 0.0,
         bitmap: 0.0,
         other: 0.0,
@@ -3638,7 +3642,7 @@ async fn test_scalar_index_usage_auto_matches_always(
         for usage in [
             ScalarIndexUsage::Always,
             ScalarIndexUsage::auto(),
-            keep_everything,
+            move_everything,
         ] {
             assert_eq!(
                 filtered_ids(&dataset, &filter, Some(usage)).await,
@@ -3663,8 +3667,15 @@ async fn test_scalar_index_usage_auto_moves_broad_range_to_refine() {
     scan.scalar_index_usage(ScalarIndexUsage::auto()).unwrap();
     let auto = scan.explain_plan(true).await.unwrap();
     assert!(auto.contains("refine_filter=x < Int32(90)"), "{auto}");
-    assert!(auto.contains("[y = 3]@y_idx(Bitmap) est="), "{auto}");
-    assert!(auto.contains("-> index, [x < 90]@x_idx(BTree) est="), "{auto}");
+    // The default bitmap threshold is 1, so its condition is not estimated.
+    assert!(
+        auto.contains("[y = 3]@y_idx(Bitmap) est=none max=100.00% -> index"),
+        "{auto}"
+    );
+    assert!(
+        auto.contains("-> index, [x < 90]@x_idx(BTree) est="),
+        "{auto}"
+    );
     assert!(auto.contains("-> refine]"), "{auto}");
 
     assert_eq!(

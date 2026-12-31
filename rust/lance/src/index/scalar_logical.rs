@@ -308,7 +308,11 @@ impl ScalarIndex for LogicalScalarIndex {
     ) -> Result<Option<MatchingRowsEstimate>> {
         let estimates: Vec<Option<MatchingRowsEstimate>> = self
             .fanout
-            .run(|i| async move { self.segments[i].estimate_matching_rows(query, metrics).await })
+            .run(|i| async move {
+                self.segments[i]
+                    .estimate_matching_rows(query, metrics)
+                    .await
+            })
             .try_collect()
             .await?;
         // Segments cover disjoint fragments, so their counts add. One segment

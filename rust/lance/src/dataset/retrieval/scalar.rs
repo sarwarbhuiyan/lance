@@ -13,7 +13,9 @@ use lance_index::{
     metrics::NoOpMetricsCollector,
     prefilter::PreFilter,
     scalar::BuiltinIndexType,
-    scalar::expression::{ScalarIndexExpr, ScalarIndexLoader, ScalarIndexUsage, create_filter_plan},
+    scalar::expression::{
+        ScalarIndexExpr, ScalarIndexLoader, ScalarIndexUsage, create_filter_plan,
+    },
 };
 use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, index_details_are_row_addrs};

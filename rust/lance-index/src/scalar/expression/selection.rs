@@ -18,8 +18,9 @@
 //! - NOT x: the estimate is `1 - s(x) - nulls(x)`, the rows where `x` is
 //!   FALSE.
 //!
-//! A condition without an estimate keeps its index. Moving a condition never
-//! changes results: the refine expression checks it on every candidate row.
+//! A condition without an estimate keeps its index; a condition whose
+//! threshold is 1 is not estimated at all. Moving a condition never changes
+//! results: the refine expression checks it on every candidate row.
 
 use std::fmt;
 use std::str::FromStr;
@@ -91,10 +92,16 @@ impl FromStr for ScalarIndexUsage {
 /// The share of an index's rows above which [`ScalarIndexUsage::Auto`]
 /// checks a condition on candidate rows instead of searching the index.
 ///
-/// The defaults come from local benchmarks of filtered reads on 10M and 20M
-/// row tables, where a B-tree range stopped paying off at about 10% of rows
-/// and a bitmap between 10% and 50%. Each threshold is a share of rows from 0
-/// to 1: 0 never searches an index it can estimate, 1 always searches it.
+/// Each threshold is a share of rows from 0 to 1. A condition whose estimate
+/// is above it is checked on candidate rows; 1 always searches the index.
+///
+/// The defaults come from a benchmark of filtered reads on a 10M-row table
+/// (the `scalar_index_usage` bench of the `lance` crate). A B-tree range
+/// stopped paying off at about 25% of rows. A bitmap's cost follows the number
+/// of postings it reads rather than the share of rows: with 1,000 keys the
+/// index beat a scan even at 90% of rows, while with 100,000 keys it lost from
+/// about 5%. No bitmap threshold suits both, so by default a bitmap condition
+/// is always searched; lower `bitmap` for columns with many keys.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SelectivityThresholds {
     /// Threshold for B-tree indices.
@@ -108,9 +115,9 @@ pub struct SelectivityThresholds {
 impl Default for SelectivityThresholds {
     fn default() -> Self {
         Self {
-            btree: 0.1,
-            bitmap: 0.25,
-            other: 0.1,
+            btree: 0.2,
+            bitmap: 1.0,
+            other: 0.2,
         }
     }
 }
@@ -131,7 +138,9 @@ impl SelectivityThresholds {
         Ok(())
     }
 
-    fn for_index_type(&self, index_type: &str) -> f64 {
+    /// The threshold for an index of `index_type`, as named by
+    /// [`ScalarIndexSearch::index_type`](super::ScalarIndexSearch::index_type).
+    pub fn for_index_type(&self, index_type: &str) -> f64 {
         if index_type.eq_ignore_ascii_case("btree") {
             self.btree
         } else if index_type.eq_ignore_ascii_case("bitmap") {
@@ -395,6 +404,15 @@ mod tests {
     /// `z` has an index that cannot estimate.
     const NULL_SHARE: f64 = 0.1;
 
+    /// Thresholds the cases below are written for, independent of the defaults.
+    fn auto() -> ScalarIndexUsage {
+        ScalarIndexUsage::Auto(SelectivityThresholds {
+            btree: 0.1,
+            bitmap: 0.25,
+            other: 0.1,
+        })
+    }
+
     struct Indices {
         usage: ScalarIndexUsage,
         columns: HashMap<String, (DataType, MultiQueryParser)>,
@@ -516,7 +534,7 @@ mod tests {
 
     #[test]
     fn auto_moves_a_broad_and_condition_to_refine() {
-        let plan = plan_filter("x < 50 AND y = 3", ScalarIndexUsage::auto());
+        let plan = plan_filter("x < 50 AND y = 3", auto());
         assert_eq!(index_query(&plan).unwrap(), "[y = 3]@y_idx(Bitmap)");
         assert_eq!(refine(&plan).unwrap(), "x < Int32(50)");
         assert!(plan.skip_recheck);
@@ -535,7 +553,7 @@ mod tests {
 
     #[test]
     fn auto_searches_kept_conditions_most_selective_first() {
-        let plan = plan_filter("x < 9 AND y = 3", ScalarIndexUsage::auto());
+        let plan = plan_filter("x < 9 AND y = 3", auto());
         assert_eq!(
             index_query(&plan).unwrap(),
             "AND([y = 3]@y_idx(Bitmap),[x < 9]@x_idx(BTree))"
@@ -545,7 +563,7 @@ mod tests {
 
     #[test]
     fn auto_keeps_a_condition_without_an_estimate() {
-        let plan = plan_filter("z > 90 AND x > 10", ScalarIndexUsage::auto());
+        let plan = plan_filter("z > 90 AND x > 10", auto());
         assert_eq!(index_query(&plan).unwrap(), "[z > 90]@z_idx(BTree)");
         assert_eq!(refine(&plan).unwrap(), "x > Int32(10)");
         assert_eq!(plan.index_choices[0].estimate, None);
@@ -558,7 +576,7 @@ mod tests {
 
     #[test]
     fn auto_scans_when_every_condition_is_broad() {
-        let plan = plan_filter("x < 50 AND y > 30", ScalarIndexUsage::auto());
+        let plan = plan_filter("x < 50 AND y > 30", auto());
         assert_eq!(index_query(&plan), None);
         assert_eq!(refine(&plan).unwrap(), "x < Int32(50) AND y > Int32(30)");
     }
@@ -571,7 +589,7 @@ mod tests {
     #[case::bitmap_only("y < 12 OR y > 87", IndexDecision::Index)]
     #[case::bitmap_only_too_broad("y < 16 OR y > 83", IndexDecision::Refine)]
     fn auto_sums_the_branches_of_an_or(#[case] filter: &str, #[case] expected: IndexDecision) {
-        let plan = plan_filter(filter, ScalarIndexUsage::auto());
+        let plan = plan_filter(filter, auto());
         let [choice] = plan.index_choices.as_slice() else {
             panic!("expected one choice, got {:?}", plan.index_choices);
         };
@@ -581,7 +599,7 @@ mod tests {
 
     #[test]
     fn auto_estimates_not_as_the_false_rows() {
-        let plan = plan_filter("NOT (y = 3)", ScalarIndexUsage::auto());
+        let plan = plan_filter("NOT (y = 3)", auto());
         let [choice] = plan.index_choices.as_slice() else {
             panic!("expected one choice, got {:?}", plan.index_choices);
         };
@@ -591,7 +609,7 @@ mod tests {
         assert_eq!(choice.decision, IndexDecision::Refine);
         assert_eq!(index_query(&plan), None);
 
-        let broad_value_plan = plan_filter("NOT (y < 90)", ScalarIndexUsage::auto());
+        let broad_value_plan = plan_filter("NOT (y < 90)", auto());
         assert_eq!(
             broad_value_plan.index_choices[0].decision,
             IndexDecision::Index

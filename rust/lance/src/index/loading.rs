@@ -1167,11 +1167,12 @@ impl Dataset {
                 ScalarIndexPlanning::Query(fragment_scope),
             )
             .await?;
-        if index_usage == ScalarIndexUsage::Always {
+        let ScalarIndexUsage::Auto(thresholds) = index_usage else {
             return Ok(info);
-        }
+        };
         let selectivity =
-            crate::index::selectivity::estimate_planned_searches(self, expr, &info).await?;
+            crate::index::selectivity::estimate_planned_searches(self, expr, &info, &thresholds)
+                .await?;
         Ok(info.with_index_usage(index_usage, selectivity))
     }
 

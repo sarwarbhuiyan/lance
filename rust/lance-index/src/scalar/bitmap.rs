@@ -131,6 +131,11 @@ const BITMAP_PROJECTION: &[&str] = &["bitmaps"];
 /// count a query's rows. Above it, reading the postings costs about as much as
 /// the search, so the index declines to estimate.
 const MAX_ESTIMATE_POSTING_BYTES: u64 = 64 * 1024 * 1024;
+/// The most postings [`BitmapIndex::estimate_matching_rows`] reads. A query
+/// that matches more keys is estimated from an evenly spaced sample of them:
+/// each posting read costs about the same however small it is, so counting
+/// every one of many small postings costs as much as the search.
+const MAX_ESTIMATE_POSTINGS: usize = 1024;
 
 /// The window of `windows` that holds `row`. Windows are sorted and disjoint.
 fn posting_window(windows: &[BinaryReadWindow], row: usize) -> Option<&BinaryReadWindow> {
@@ -996,8 +1001,9 @@ impl BitmapIndex {
             .map(|(key, &offset)| (&key.0, offset))
     }
 
-    /// Count the rows `query` matches by reading the postings of its keys,
-    /// when their estimated size is at most [`MAX_ESTIMATE_POSTING_BYTES`].
+    /// Count the rows `query` matches by reading the postings of its keys, or
+    /// of an evenly spaced sample of [`MAX_ESTIMATE_POSTINGS`] of them, when
+    /// their estimated size is at most [`MAX_ESTIMATE_POSTING_BYTES`].
     ///
     /// Only the key dictionary and the null rows are in memory, and a posting's
     /// size in the file does not bound its row count, so the count comes from
@@ -1034,6 +1040,13 @@ impl BitmapIndex {
         if offsets.is_empty() {
             return MatchingRowsEstimate::new(0, 0, null_rows).map(Some);
         }
+        let matched_keys = offsets.len();
+        if matched_keys > MAX_ESTIMATE_POSTINGS {
+            offsets = (0..MAX_ESTIMATE_POSTINGS)
+                .map(|sample| offsets[sample * matched_keys / MAX_ESTIMATE_POSTINGS])
+                .collect();
+        }
+        let sampled_keys = offsets.len();
         let ranges = offsets
             .chunk_by(|left, right| *left + 1 == *right)
             .map(|run| run[0]..run[run.len() - 1] + 1)
@@ -1058,10 +1071,14 @@ impl BitmapIndex {
         .try_collect()
         .await?;
         // A posting that selects whole fragments has no row count.
-        let Some(rows) = counts
+        let Some(sampled_rows) = counts
             .into_iter()
             .try_fold(0_u64, |rows, count| rows.checked_add(count?))
         else {
+            return Ok(None);
+        };
+        let rows = u128::from(sampled_rows) * matched_keys as u128 / sampled_keys as u128;
+        let Ok(rows) = u64::try_from(rows) else {
             return Ok(None);
         };
         MatchingRowsEstimate::new(rows, rows, null_rows).map(Some)
@@ -9434,10 +9451,13 @@ mod tests {
     #[rstest]
     #[case::equals(SargableQuery::Equals(ScalarValue::UInt32(Some(3))), 40)]
     #[case::absent(SargableQuery::Equals(ScalarValue::UInt32(Some(42))), 0)]
-    #[case::range(SargableQuery::Range(
-        Bound::Included(ScalarValue::UInt32(Some(2))),
-        Bound::Excluded(ScalarValue::UInt32(Some(5)))
-    ), 120)]
+    #[case::range(
+        SargableQuery::Range(
+            Bound::Included(ScalarValue::UInt32(Some(2))),
+            Bound::Excluded(ScalarValue::UInt32(Some(5)))
+        ),
+        120
+    )]
     #[case::in_list(SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![0, 9, 42]))), 110)]
     #[case::is_null(SargableQuery::IsNull(), 450)]
     #[tokio::test]
@@ -9465,5 +9485,57 @@ mod tests {
             panic!("bitmap search is exact");
         };
         assert_eq!(rows.len(), Some(expected));
+    }
+
+    // A range over more keys than an estimate reads is extrapolated from a
+    // sample of their postings, which is exact when postings are equal.
+    #[tokio::test]
+    async fn test_estimate_matching_rows_samples_many_keys() {
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let keys = 2 * MAX_ESTIMATE_POSTINGS as u32;
+        let values = (0..keys)
+            .flat_map(|key| std::iter::repeat_n(key, 3))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::UInt32, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let rows = values.len() as u64;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::UInt32Array::from(values)),
+                Arc::new(arrow_array::UInt64Array::from_iter_values(0..rows)),
+            ],
+        )
+        .unwrap();
+        let stream = stream::once(async move { Ok(batch) });
+        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        BitmapIndexPlugin::train_bitmap_index(stream, store.as_ref())
+            .await
+            .unwrap();
+        let index = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::UInt32(Some(10))),
+            Bound::Unbounded,
+        );
+        let estimate = index
+            .estimate_matching_rows(&query, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = 3 * u64::from(keys - 10);
+        assert_eq!(
+            estimate,
+            MatchingRowsEstimate::new(expected, expected, 0).unwrap()
+        );
     }
 }

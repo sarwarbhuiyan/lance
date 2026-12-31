@@ -35,10 +35,9 @@ pub use lance_index_core::remapping::{
 pub use lance_index_core::scalar::{
     AnyQuery, BuiltinIndexType, CreatedIndex, IndexBinaryReader, IndexFile, IndexReader,
     IndexStore, IndexWriter, LANCE_SCALAR_INDEX, LOOKUP_KEY_INDEX, MatchingRowsEstimate,
-    OldIndexDataFilter,
-    OrderedScalarIndex, RowIdRemapper, ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult,
-    TrainingCriteria, TrainingOrdering, UpdateCriteria, downcast_scalar_index, lookup_batch,
-    lookup_schema,
+    OldIndexDataFilter, OrderedScalarIndex, RowIdRemapper, ScalarIndex, ScalarIndexParams,
+    SearchOptions, SearchResult, TrainingCriteria, TrainingOrdering, UpdateCriteria,
+    downcast_scalar_index, lookup_batch, lookup_schema,
 };
 
 /// The most matches one built-in index's [`ScalarIndex::lookup`] batch holds.

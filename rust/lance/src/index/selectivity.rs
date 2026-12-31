@@ -14,23 +14,25 @@ use futures::future::try_join_all;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::expression::{
     IndexInformationProvider, ScalarIndexExpr, ScalarIndexLoader, ScalarIndexSearch,
-    SelectivityEstimate, apply_scalar_indices,
+    SelectivityEstimate, SelectivityThresholds, apply_scalar_indices,
 };
 use log::warn;
 
+use crate::Result;
 use crate::dataset::Dataset;
 use crate::index::loading::ScalarIndexInfo;
-use crate::Result;
 
 /// Estimate the share of rows each search of `expr`'s index plan matches.
 ///
-/// A search is left out when its index cannot estimate it, when its fragment
-/// coverage is unknown, or when a covered fragment has no physical row count.
+/// A search is left out when its threshold is 1, since no estimate can move
+/// it off its index; when its index cannot estimate it; when its fragment
+/// coverage is unknown; or when a covered fragment has no physical row count.
 /// Such a search keeps its index.
-pub(crate) async fn estimate_planned_searches(
+pub async fn estimate_planned_searches(
     dataset: &Dataset,
     expr: &Expr,
     index_info: &ScalarIndexInfo,
+    thresholds: &SelectivityThresholds,
 ) -> Result<Vec<(ScalarIndexSearch, SelectivityEstimate)>> {
     let Some(index_query) = apply_scalar_indices(expr.clone(), index_info)?.scalar_query else {
         return Ok(Vec::new());
@@ -40,6 +42,7 @@ pub(crate) async fn estimate_planned_searches(
     let estimates = try_join_all(
         searches
             .into_iter()
+            .filter(|search| thresholds.for_index_type(&search.index_type) < 1.0)
             .map(|search| estimate_search(dataset, index_info, search)),
     )
     .await?;
@@ -76,7 +79,11 @@ async fn estimate_search(
         .load_index(&search.column, &search.index_name, &metrics)
         .await
     {
-        Ok(index) => index.estimate_matching_rows(search.query.as_ref(), &metrics).await,
+        Ok(index) => {
+            index
+                .estimate_matching_rows(search.query.as_ref(), &metrics)
+                .await
+        }
         Err(error) => Err(error),
     };
     let estimate = match estimate {

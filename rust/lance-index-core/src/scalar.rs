@@ -984,7 +984,9 @@ pub fn downcast_scalar_index<T: ScalarIndex + 'static>(
 ///
 /// Counts are rows the index holds, which can include deleted rows. `lower`
 /// and `upper` bracket the rows for which the query is TRUE, to the precision
-/// the index keeps: a B-tree, for example, counts whole pages. `null_rows` is
+/// the index keeps: a B-tree, for example, counts whole pages. An index that
+/// extrapolates from a sample, because counting exactly would cost about as
+/// much as the search, gives its extrapolation as both bounds. `null_rows` is
 /// the number of rows for which the query is NULL (unknown), which a planner
 /// needs to estimate the negation of the query.
 ///
@@ -999,9 +1001,9 @@ pub fn downcast_scalar_index<T: ScalarIndex + 'static>(
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchingRowsEstimate {
-    /// The fewest rows for which the query can be TRUE.
+    /// The fewest rows for which the query is estimated to be TRUE.
     pub lower: u64,
-    /// The most rows for which the query can be TRUE.
+    /// The most rows for which the query is estimated to be TRUE.
     pub upper: u64,
     /// The rows for which the query is NULL.
     pub null_rows: u64,

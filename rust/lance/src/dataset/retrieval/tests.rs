@@ -4906,7 +4906,10 @@ async fn test_scoped_exact_scalar_filter_with_auto_usage(
     let always = evaluate_scoped_exact_scalar_filter(&ds, &expr, None, &[], None)
         .await
         .unwrap();
-    assert!(matches!(always, ExactScalarEval::Exact { .. }), "{always:?}");
+    assert!(
+        matches!(always, ExactScalarEval::Exact { .. }),
+        "{always:?}"
+    );
 
     let auto = evaluate_scoped_exact_scalar_filter_with_usage(
         &ds,

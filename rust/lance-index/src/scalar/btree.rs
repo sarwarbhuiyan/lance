@@ -17,8 +17,8 @@ use std::{
 
 use super::{
     AnyQuery, BuiltinIndexType, IndexFile, IndexReader, IndexStore, IndexWriter, LOOKUP_BATCH_SIZE,
-    MatchingRowsEstimate, MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
-    SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
+    MatchingRowsEstimate, MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex,
+    ScalarIndexParams, SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
 use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
 use crate::scalar::lance_format::LanceIndexStore;
@@ -9930,14 +9930,17 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::range(SargableQuery::Range(
-        Bound::Included(ScalarValue::Int32(Some(100))),
-        Bound::Excluded(ScalarValue::Int32(Some(400)))
-    ), 4)]
-    #[case::broad_range(SargableQuery::Range(
-        Bound::Unbounded,
-        Bound::Excluded(ScalarValue::Int32(Some(900)))
-    ), 2)]
+    #[case::range(
+        SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(100))),
+            Bound::Excluded(ScalarValue::Int32(Some(400)))
+        ),
+        4
+    )]
+    #[case::broad_range(
+        SargableQuery::Range(Bound::Unbounded, Bound::Excluded(ScalarValue::Int32(Some(900)))),
+        2
+    )]
     #[case::equals(SargableQuery::Equals(ScalarValue::Int32(Some(7))), 2)]
     #[case::in_list(SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![1, 500, 949]))), 6)]
     #[case::absent(SargableQuery::Equals(ScalarValue::Int32(Some(5_000))), 1)]
@@ -9960,10 +9963,11 @@ mod tests {
             panic!("btree search is exact");
         };
         let exact = rows.len().unwrap();
-        let estimate = ScalarIndex::estimate_matching_rows(index.as_ref(), &query, &NoOpMetricsCollector)
-            .await
-            .unwrap()
-            .unwrap();
+        let estimate =
+            ScalarIndex::estimate_matching_rows(index.as_ref(), &query, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(
             estimate.lower <= exact && exact <= estimate.upper,
             "{estimate:?} does not bracket {exact}"
