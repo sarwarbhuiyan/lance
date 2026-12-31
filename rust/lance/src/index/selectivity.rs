@@ -46,7 +46,10 @@ pub async fn estimate_planned_searches(
             .into_iter()
             .filter(|search| {
                 thresholds.for_index_type(&search.index_type) < 1.0
-                    && schema.fields.iter().any(|field| field.name == search.column)
+                    && schema
+                        .fields
+                        .iter()
+                        .any(|field| field.name == search.column)
             })
             .map(|search| estimate_search(dataset, index_info, search)),
     )
