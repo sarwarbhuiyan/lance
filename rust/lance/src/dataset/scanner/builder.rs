@@ -905,7 +905,7 @@ impl Scanner {
     /// [`ScalarIndexUsage::Always`], the default, searches every eligible
     /// index. [`ScalarIndexUsage::Auto`] estimates the share of rows each
     /// condition matches from the open index, and checks a condition above
-    /// its [`SelectivityThresholds`] on the rows the other conditions select
+    /// its [`SelectivityThresholds`](super::SelectivityThresholds) on the rows the other conditions select
     /// instead of searching its index. Results do not change. This applies to
     /// scans and to the prefilters of vector and full text searches; the
     /// explain plan shows each condition's estimate and decision.
